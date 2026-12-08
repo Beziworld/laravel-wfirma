@@ -110,6 +110,7 @@ it('collects nested validation errors', function (): void {
 });
 
 it('maps fatal statuses', function (): void {
+    config()->set('wfirma.retry.attempts', 1);
     Http::fake(['*' => Http::sequence()
         ->push(['status' => ['code' => 'AUTH']], 401)
         ->push(['status' => ['code' => 'TOTAL REQUESTS LIMIT EXCEEDED']])

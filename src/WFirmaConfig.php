@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace Beziworld\WFirma;
 
 use Beziworld\WFirma\Exceptions\InvalidConfiguration;
+use Beziworld\WFirma\Support\RetryPolicy;
 
 /**
  * Validated, immutable view of the "wfirma" configuration file.
  */
 final readonly class WFirmaConfig
 {
+    public const string DEFAULT_URL = 'https://api2.wfirma.pl';
+
     public function __construct(
         #[\SensitiveParameter]
         public string $accessKey,
@@ -20,6 +23,11 @@ final readonly class WFirmaConfig
         public ?string $companyId = null,
         public string $baseUrl = 'https://api2.wfirma.pl',
         public int $timeout = 30,
+        public int $retryAttempts = 3,
+        public int $retrySleep = 200,
+        public ?string $logChannel = null,
+        #[\SensitiveParameter]
+        public ?string $webhookSecret = null,
     ) {}
 
     /**
@@ -34,7 +42,21 @@ final readonly class WFirmaConfig
             companyId: self::string($config['company_id'] ?? null),
             baseUrl: rtrim(self::string($config['base_url'] ?? null) ?? 'https://api2.wfirma.pl', '/'),
             timeout: is_numeric($config['timeout'] ?? null) && (int) $config['timeout'] > 0 ? (int) $config['timeout'] : 30,
+            retryAttempts: self::positiveInt(data_get($config, 'retry.attempts'), 3),
+            retrySleep: self::positiveInt(data_get($config, 'retry.sleep'), 200),
+            logChannel: self::string(data_get($config, 'log.channel')),
+            webhookSecret: self::string(data_get($config, 'webhooks.secret')),
         );
+    }
+
+    public function retryPolicy(): RetryPolicy
+    {
+        return new RetryPolicy($this->retryAttempts, $this->retrySleep);
+    }
+
+    private static function positiveInt(mixed $value, int $default): int
+    {
+        return is_numeric($value) && (int) $value >= 1 ? (int) $value : $default;
     }
 
     private static function string(mixed $value): ?string

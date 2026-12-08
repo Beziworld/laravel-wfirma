@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Beziworld\WFirma;
 
+use Beziworld\WFirma\Data\CorrectionRequest;
 use Beziworld\WFirma\Data\Invoice;
 use Beziworld\WFirma\Data\InvoiceRequest;
 use Beziworld\WFirma\Exceptions\ApiException;
+use Beziworld\WFirma\Exceptions\InvalidConfiguration;
+use Beziworld\WFirma\Support\HttpLogger;
+use DateTimeInterface;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\URL;
+use InvalidArgumentException;
+use Psr\Log\LoggerInterface;
 
 /**
  * Client of the wFirma API (api2.wfirma.pl) using API key authentication and JSON.
@@ -20,9 +27,20 @@ use Illuminate\Http\Client\Response;
  */
 class WFirmaClient
 {
+    /**
+     * Webhook events documented by wFirma.
+     */
+    public const array WEBHOOK_EVENTS = ['invoice/add', 'payments/add', 'warehouse_good/change_state', 'invoice_ksefs/change_state'];
+
+    /**
+     * Actions that only read data and are therefore safe to repeat after a transient failure.
+     */
+    private const array READ_ONLY_ACTIONS = ['find', 'get', 'download'];
+
     public function __construct(
         private readonly HttpFactory $http,
         private readonly WFirmaConfig $config,
+        private readonly ?LoggerInterface $logger = null,
     ) {}
 
     public function config(): WFirmaConfig
@@ -33,6 +51,55 @@ class WFirmaClient
     public function createInvoice(InvoiceRequest $request): Invoice
     {
         return Invoice::fromArray($this->records($this->call('invoices', 'add', body: $this->wrap('invoices', 'invoice', [$request->toArray()])), 'invoices', 'invoice')[0] ?? []);
+    }
+
+    /**
+     * Creates a pro forma invoice from the request, whatever document type the request names.
+     */
+    public function createProforma(InvoiceRequest $request): Invoice
+    {
+        return $this->createInvoice(new InvoiceRequest(
+            contractor: $request->contractor,
+            contents: $request->contents,
+            type: str_ends_with($request->type, 'bill') ? 'proforma_bill' : 'proforma',
+            paymentMethod: $request->paymentMethod,
+            date: $request->date,
+            disposalDate: $request->disposalDate,
+            paymentDate: $request->paymentDate,
+            priceType: $request->priceType,
+            currency: $request->currency,
+            attributes: $request->attributes,
+        ));
+    }
+
+    /**
+     * Issues a correction of an existing invoice (or of its latest correction).
+     */
+    public function createCorrection(CorrectionRequest $request): Invoice
+    {
+        return Invoice::fromArray($this->records($this->call('invoices', 'add', body: $this->wrap('invoices', 'invoice', [$request->toArray()])), 'invoices', 'invoice')[0] ?? []);
+    }
+
+    /**
+     * Updates fields of an invoice, e.g. ['description' => '...', 'paymentdate' => '2026-12-31'].
+     *
+     * @param array<string, mixed> $fields
+     */
+    public function updateInvoice(int $id, array $fields): Invoice
+    {
+        return Invoice::fromArray($this->records($this->call('invoices', 'edit', $id, $this->wrap('invoices', 'invoice', [$fields])), 'invoices', 'invoice')[0] ?? []);
+    }
+
+    /**
+     * Current KSeF state of an invoice.
+     *
+     * wFirma submits issued sales invoices to KSeF on its own; the returned
+     * invoice carries ksefStatus, ksefNumber and ksefRegisteredAt once KSeF has
+     * processed it.
+     */
+    public function ksefStatus(int $id): Invoice
+    {
+        return $this->invoice($id);
     }
 
     public function invoice(int $id): Invoice
@@ -120,6 +187,79 @@ class WFirmaClient
     public function findGoods(array $conditions = [], int $page = 1, int $limit = 20): array
     {
         return $this->records($this->find('goods', $conditions, $page, $limit, 'Good.id', 'desc'), 'goods', 'good');
+    }
+
+    /**
+     * Registers a payment of an invoice.
+     *
+     * @param string|null $paymentMethod "transfer", "cash", "compensation", "cod" or "payment_card".
+     * @return array<array-key, mixed>
+     */
+    public function addPayment(int $invoiceId, float $value, ?DateTimeInterface $date = null, ?string $paymentMethod = null): array
+    {
+        $payment = array_filter([
+            'object_name' => 'invoice',
+            'object_id' => $invoiceId,
+            'value' => number_format($value, 2, '.', ''),
+            'date' => $date?->format('Y-m-d'),
+            'payment_method' => $paymentMethod,
+        ], static fn(mixed $item): bool => $item !== null);
+
+        return $this->records($this->call('payments', 'add', body: $this->wrap('payments', 'payment', [$payment])), 'payments', 'payment')[0] ?? [];
+    }
+
+    /**
+     * @param array<string, scalar> $conditions e.g. ['Payment.date ge' => '2026-11-01'].
+     * @return list<array<array-key, mixed>>
+     */
+    public function findPayments(array $conditions = [], int $page = 1, int $limit = 20): array
+    {
+        return $this->records($this->find('payments', $conditions, $page, $limit, 'Payment.id', 'desc'), 'payments', 'payment');
+    }
+
+    /**
+     * Registers a webhook.
+     *
+     * Without a URL the package route is used, with the event and the
+     * configured secret token in the query string; wFirma does not sign
+     * webhook requests, so the token is what authenticates them.
+     *
+     * @param string $event One of WEBHOOK_EVENTS, e.g. "invoice_ksefs/change_state".
+     * @param string $dataType "json" or "xml".
+     * @return array<array-key, mixed>
+     */
+    public function createWebhook(string $event, ?string $url = null, string $dataType = 'json'): array
+    {
+        if (! in_array($event, self::WEBHOOK_EVENTS, true)) {
+            throw new InvalidArgumentException(sprintf('Unsupported wFirma webhook event "%s".', $event));
+        }
+
+        $webhook = ['url' => $url ?? $this->webhookUrl($event), 'event' => $event, 'data_type' => $dataType];
+
+        return $this->records($this->call('webhooks', 'add', body: $this->wrap('webhooks', 'webhook', [$webhook])), 'webhooks', 'webhook')[0] ?? [];
+    }
+
+    /**
+     * @return list<array<array-key, mixed>>
+     */
+    public function webhooks(int $page = 1, int $limit = 20): array
+    {
+        return $this->records($this->find('webhooks', [], $page, $limit, 'Webhook.id', 'desc'), 'webhooks', 'webhook');
+    }
+
+    public function deleteWebhook(int $id): void
+    {
+        $this->call('webhooks', 'delete', $id);
+    }
+
+    /**
+     * Address of the package webhook route for the event, including the secret token.
+     */
+    public function webhookUrl(string $event): string
+    {
+        $secret = $this->config->webhookSecret ?? throw InvalidConfiguration::missing('webhooks.secret', 'WFIRMA_WEBHOOK_SECRET');
+
+        return URL::route('wfirma.webhook', ['event' => $event, 'token' => $secret]);
     }
 
     /**
@@ -242,6 +382,16 @@ class WFirmaClient
             ->acceptJson()
             ->timeout($this->config->timeout)
             ->withUserAgent('beziworld-laravel-wfirma/1.0');
+
+        if ($this->logger !== null) {
+            $request->withMiddleware(HttpLogger::middleware($this->logger, 'wFirma'));
+        }
+
+        // Only read-only actions are retried. Every write (invoices, corrections, e-mails, payments,
+        // webhooks, deletions) lacks an idempotency key, so repeating it could duplicate the effect.
+        if (in_array($action, self::READ_ONLY_ACTIONS, true)) {
+            $request = $this->config->retryPolicy()->apply($request);
+        }
 
         if ($body !== null) {
             // JSON_FORCE_OBJECT keeps the numerically keyed records as objects, which wFirma requires.

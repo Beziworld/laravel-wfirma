@@ -14,6 +14,7 @@ final readonly class InvoiceContent
     /**
      * @param string $vat Rate such as "23", "8", "5", "0", "zw", "np".
      * @param array<string, mixed> $attributes Other fields, e.g. ['classification' => '62.01.11.0', 'discount_percent' => 10].
+     * @param int|null $parentId On a correction: id of the corrected line; null adds a new line.
      */
     public function __construct(
         public string $name,
@@ -22,6 +23,7 @@ final readonly class InvoiceContent
         public string $vat = '23',
         public string $unit = 'szt.',
         public array $attributes = [],
+        public ?int $parentId = null,
     ) {
         if ($count <= 0) {
             throw new InvalidArgumentException('Count must be positive.');
@@ -33,7 +35,9 @@ final readonly class InvoiceContent
      */
     public function toArray(): array
     {
-        return [
+        $parent = $this->parentId === null ? [] : ['parent_id' => $this->parentId];
+
+        return $parent + [
             'name' => $this->name,
             'unit' => $this->unit,
             'count' => self::decimal($this->count),

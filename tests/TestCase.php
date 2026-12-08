@@ -20,5 +20,7 @@ abstract class TestCase extends Orchestra
         $app['config']->set('wfirma.secret_key', 'secret');
         $app['config']->set('wfirma.app_key', 'app');
         $app['config']->set('wfirma.company_id', '777');
+        $app['config']->set('wfirma.webhooks.enabled', true);
+        $app['config']->set('wfirma.webhooks.secret', 'hook-secret');
     }
 }

@@ -28,4 +28,49 @@ return [
 
     'timeout' => (int) env('WFIRMA_TIMEOUT', 30),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Retries and logging
+    |--------------------------------------------------------------------------
+    |
+    | Connection errors, HTTP 429 and 5xx responses of read-only actions (find,
+    | get, download) are retried with an exponential delay (attempts is the
+    | total number of tries, 1 disables retrying). Writes such as issuing an
+    | invoice or a correction, sending an e-mail or adding a payment are never
+    | retried, because wFirma offers no idempotency key.
+    |
+    | Set a log channel to record the method, URL, status and duration of
+    | every request. Bodies, headers and API keys are never logged.
+    |
+    */
+
+    'retry' => [
+        'attempts' => (int) env('WFIRMA_RETRY_ATTEMPTS', 3),
+        'sleep' => (int) env('WFIRMA_RETRY_SLEEP', 200),
+    ],
+
+    'log' => [
+        'channel' => env('WFIRMA_LOG_CHANNEL'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Webhooks
+    |--------------------------------------------------------------------------
+    |
+    | wFirma calls registered URLs on events such as "invoice/add",
+    | "payments/add" and "invoice_ksefs/change_state". It does not sign these
+    | requests, so the package route accepts only requests whose "token" query
+    | parameter equals the secret below; WFirma::createWebhook($event) builds
+    | such a URL. Use a long random secret.
+    |
+    */
+
+    'webhooks' => [
+        'enabled' => (bool) env('WFIRMA_WEBHOOKS_ENABLED', false),
+        'path' => env('WFIRMA_WEBHOOK_PATH', 'wfirma/webhook'),
+        'secret' => env('WFIRMA_WEBHOOK_SECRET'),
+        'middleware' => [],
+    ],
+
 ];
